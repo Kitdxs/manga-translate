@@ -1,0 +1,439 @@
+import base64, hashlib, json, os, re, threading, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
+import requests
+
+CARRIER = os.environ.get('CARRIER', 'local')
+SESSION = requests.Session()  # 连接复用,省TLS握手
+_CACHE = OrderedDict(); _CACHE_LOCK = threading.Lock(); CACHE_MAX = 3000
+def _ck(text, source, target, engine):
+    return hashlib.sha1(f'{source}>{target}:{engine}:{text}'.encode()).hexdigest()
+def cache_get(k):
+    with _CACHE_LOCK:
+        v = _CACHE.get(k)
+        if v is not None: _CACHE.move_to_end(k)
+        return v
+def cache_put(k, v):
+    with _CACHE_LOCK:
+        _CACHE[k] = v; _CACHE.move_to_end(k)
+        while len(_CACHE) > CACHE_MAX: _CACHE.popitem(last=False)
+
+# AI翻译:免费免密钥大模型轮换(2026-12-24实测),无硬编码密钥。
+# Kilo匿名约100次/小时/IP(提示词可能被上游记录,勿传隐私);OVH匿名2次/分/IP/模型;
+# Pollinations匿名约1次/45秒/网络。全挂自动切谷歌,不中断。
+AI_PROVIDERS = [
+    ('kilo', 'https://ai-gateway.kilo.ai/api/v1/chat/completions', 'kilo-auto/free'),
+    ('ovh-qwen', 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions', 'Qwen3.8-27B'),
+    ('ovh-gptoss', 'https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions', 'gpt-oss-120b'),
+    ('pollinations', 'https://text.pollinations.ai/openai', 'openai-fast'),
+]
+LANG_NAMES = {'zh-CN': 'Simplified Chinese', 'zh': 'Simplified Chinese', 'en': 'English',
+              'ja': 'Japanese', 'ko': 'Korean', 'fr': 'French', 'de': 'German',
+              'es': 'Spanish', 'ru': 'Russian'}
+
+# Argos离线引擎(MIT/CC0,模型en_zh+ja_en)+LibreTranslate兼容API层(自研实现,未抄AGPL代码)
+# 融合方式:LibreTranslate式接口(/libretranslate/translate|/languages|/detect及/translate的q格式)
+# 底层优先Argos离线(ctranslate2直跑,免stanza/torch),无模型载体自动切谷歌并在method如实标注。
+_ARGOS_CACHE = {}; _ARGOS_OK = None
+def _argos_root():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for c in [os.environ.get('ARGOS_MODEL_DIR'), os.path.join(here, 'argos-models'),
+              os.path.join(here, '..', 'argos-models'), '/app/argos-models',
+              os.path.join(os.getcwd(), 'argos-models')]:
+        if c and os.path.isdir(c): return c
+    return None
+def _argos_pair_dir(root, pair):
+    base = os.path.join(root, pair)
+    if not os.path.isdir(base): return None
+    if os.path.isfile(os.path.join(base, 'sentencepiece.model')): return base
+    for sub in sorted(os.listdir(base)):
+        d = os.path.join(base, sub)
+        if os.path.isfile(os.path.join(d, 'sentencepiece.model')) and os.path.isdir(os.path.join(d, 'model')): return d
+    return None
+def argos_available():
+    global _ARGOS_OK
+    if _ARGOS_OK is None:
+        root = _argos_root()
+        try:
+            import ctranslate2, sentencepiece  # noqa
+            _ARGOS_OK = bool(root and _argos_pair_dir(root, 'en_zh'))
+        except Exception:
+            _ARGOS_OK = False
+    return _ARGOS_OK
+def _argos_load(pair):
+    if pair not in _ARGOS_CACHE:
+        import ctranslate2, sentencepiece as spm
+        d = _argos_pair_dir(_argos_root(), pair)
+        if not d: raise RuntimeError(f'argos model {pair} missing')
+        sp = spm.SentencePieceProcessor(); sp.load(os.path.join(d, 'sentencepiece.model'))
+        tr = ctranslate2.Translator(os.path.join(d, 'model'), device='cpu', inter_threads=1, intra_threads=2)
+        _ARGOS_CACHE[pair] = (sp, tr)
+    return _ARGOS_CACHE[pair]
+def _argos_pair_batch(pair, texts):
+    sp, tr = _argos_load(pair)
+    toks = [sp.encode(t, out_type=str) for t in texts]
+    outs = tr.translate_batch(toks, beam_size=4)
+    return [sp.decode(o.hypotheses[0]).replace('▁', '').strip() for o in outs]
+def detect_lang(text):
+    if re.search(r'[\u3040-\u30ff]', text): return 'ja'
+    if re.search(r'[\uac00-\ud7a3]', text): return 'ko'
+    if re.search(r'[\u4e00-\u9fff]', text): return 'zh'
+    if re.search(r'[\u0400-\u04ff]', text): return 'ru'
+    return 'en'
+def argos_translate_batch(texts, source='auto', target='zh-CN'):
+    """离线:en->zh直译,ja->en->zh中转,ja->en;其余抛错由调用方兜底。"""
+    tgt = 'zh' if target.startswith('zh') else target
+    srcs = [detect_lang(t) if source in ('auto', '') else source for t in texts]
+    out = [None] * len(texts)
+    for src in set(srcs):
+        idx = [i for i, s in enumerate(srcs) if s == src]
+        batch = [texts[i] for i in idx]
+        if src == tgt: res = batch
+        elif (src, tgt) == ('en', 'zh'): res = _argos_pair_batch('en_zh', batch)
+        elif (src, tgt) == ('ja', 'en'): res = _argos_pair_batch('ja_en', batch)
+        elif (src, tgt) == ('ja', 'zh'): res = _argos_pair_batch('en_zh', _argos_pair_batch('ja_en', batch))
+        else: raise RuntimeError(f'argos offline pair {src}->{tgt} not installed')
+        for i, r in zip(idx, res): out[i] = r
+    return out
+def libre_languages():
+    return [{'code': 'en', 'name': 'English', 'targets': ['zh', 'ja']},
+            {'code': 'ja', 'name': 'Japanese', 'targets': ['en', 'zh']},
+            {'code': 'zh', 'name': 'Chinese', 'targets': ['en']}]
+def libre_detect(q):
+    texts = q if isinstance(q, list) else [q]
+    return [{'language': detect_lang(str(t)), 'confidence': 90.0} for t in texts]
+def libre_translate(q, source='auto', target='zh'):
+    """LibreTranslate兼容:q字符串/数组 -> translatedText同型;Argos优先,无模型切谷歌。"""
+    texts = [str(t) for t in q] if isinstance(q, list) else [str(q)]
+    tgt = 'zh-CN' if target in ('zh', 'zh-CN') else target
+    try:
+        if not argos_available(): raise RuntimeError('argos model not on this carrier')
+        res, method = argos_translate_batch(texts, source, tgt), 'argos-offline'
+    except Exception as e:
+        res, method = _google_many(texts, source, tgt), f'fallback:google({str(e)[:50]})'
+    det = detect_lang(texts[0]) if texts else 'en'
+    return {'translatedText': res if isinstance(q, list) else (res[0] if res else ''),
+            'detectedLanguage': {'confidence': 90.0, 'language': det}, 'method': method}
+
+# 漫画视觉OCR:免费AI视觉模型轮换(2026-12-24实测Qwen3.5-9B识别英文漫画气泡+坐标+译文)
+VISION_PROVIDERS=[
+ ('ovh-qwen35','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','Qwen3.5-9B'),
+ ('ovh-gemma','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','gemma-4-26b-a4b'),
+ ('ovh-nemotron','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','nemotron3-omni-30b'),
+ ('kilo-vl','https://ai-gateway.kilo.ai/api/v1/chat/completions','nvidia/nemotron-3.5-super-vl:free'),
+ ('ovh-qwen38','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','Qwen3.8-27B'),
+ ('ovh-qwen25vl','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','Qwen2.5-VL-72B-Instruct'),
+ ('ovh-mistral','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','mistral-small-3.2-24b-instruct-2506'),
+]
+def _parse_items(content):
+    if not content: return None
+    m=re.search(r'\[.*\]',content,re.S)
+    arr=None
+    if m:
+        try: arr=json.loads(m.group(0))
+        except Exception: arr=None
+    if arr is None:
+        # 模型思考占token导致JSON截断时,抢救已完整的对象
+        arr=[]
+        for om in re.finditer(r'\{[^{}]*"box"\s*:\s*\[[^\]]*\][^{}]*\}',content,re.S):
+            try: arr.append(json.loads(om.group(0)))
+            except Exception: pass
+        if not arr: return None
+    items=[]
+    for it in arr if isinstance(arr,list) else []:
+        if not isinstance(it,dict): continue
+        text=str(it.get('text') or '').strip(); tr=str(it.get('translation') or '').strip(); box=it.get('box')
+        if not text or not tr or not (isinstance(box,list) and len(box)==4): continue
+        try: box=[max(0,min(1000,float(x))) for x in box]
+        except Exception: continue
+        if box[2]<=box[0] or box[3]<=box[1]: continue
+        w,h=box[2]-box[0],box[3]-box[1]
+        if w<25 or h<12: continue
+        if w>880 and h>520: continue  # 整图大框=幻觉
+        if len(tr)>max(90,w*h/900): continue  # 框小字多=乱码堆叠
+        if '\ufffd' in text+tr: continue
+        items.append({'text':text,'translation':tr,'box':box})
+    # 去重叠框(保留面积小更贴合的)+阅读顺序排序
+    items.sort(key=lambda it:(it['box'][2]-it['box'][0])*(it['box'][3]-it['box'][1]))
+    kept=[]
+    for it in items:
+        dup=False
+        for k in kept:
+            ix=max(0,min(it['box'][2],k['box'][2])-max(it['box'][0],k['box'][0]))
+            iy=max(0,min(it['box'][3],k['box'][3])-max(it['box'][1],k['box'][1]))
+            if ix*iy>0.55*min((it['box'][2]-it['box'][0])*(it['box'][3]-it['box'][1]),(k['box'][2]-k['box'][0])*(k['box'][3]-k['box'][1])): dup=True;break
+        if not dup: kept.append(it)
+    kept.sort(key=lambda it:(it['box'][1]//60,it['box'][0]))
+    return kept or None
+def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN'):
+    """AI视觉识别漫画气泡文字+位置+翻译。box为0-1000归一化坐标。"""
+    t0=time.time()
+    if not image_b64 and image_url:
+        r=SESSION.get(image_url,timeout=20,headers={'User-Agent':'Mozilla/5.0'}); r.raise_for_status()
+        if len(r.content)>8*1024*1024: raise ValueError('image too large')
+        image_b64=base64.b64encode(r.content).decode()
+    if not image_b64: raise ValueError('image_b64/image_url required')
+    if len(image_b64)>12*1024*1024: raise ValueError('image too large, resize first')
+    _head=image_b64[:16]
+    mime='image/png' if _head.startswith('iVBOR') else ('image/webp' if _head.startswith('UklGR') else ('image/gif' if _head.startswith('R0lGO') else 'image/jpeg'))
+    tgt=LANG_NAMES.get(target,target)
+    prompt=(f'OCR this manga/comic image. Output ONLY a JSON array, no markdown: '
+            f'[{{"text":"original text","translation":"{tgt} translation","box":[x1,y1,x2,y2]}}] '
+            f'box coordinates normalized 0-1000 relative to image width and height. '
+            f'One item per speech bubble, caption and sound effect. Box must tightly fit the bubble, never the whole panel. Ignore logos, watermarks, page numbers, site names and ads. Translate naturally preserving tone and names. '
+            f'If no text, output []. Be brief, no reasoning, output JSON immediately.')
+    errors=[]; deadline=t0+40  # 总上限40s,限速快速失败不无限等
+    _rot=int(t0)%len(VISION_PROVIDERS); providers=VISION_PROVIDERS[_rot:]+VISION_PROVIDERS[:_rot]  # 轮换起点分摊限速
+    if True:
+     for name,url,model in providers:
+         remain=deadline-time.time()
+         if remain<3: errors.append('总超时40s'); break
+         try:
+             r=SESSION.post(url,json={'model':model,'messages':[{'role':'user','content':[
+                 {'type':'text','text':prompt},
+                 {'type':'image_url','image_url':{'url':'data:'+mime+';base64,'+image_b64}}]}],
+                 'temperature':0.1,'max_tokens':6000},
+                 headers={'Content-Type':'application/json','User-Agent':'manga-translate/1.0'},timeout=max(3,min(16,remain)))
+             if r.status_code==429: errors.append(f'{name}:429限速'); continue
+             r.raise_for_status()
+             msg=r.json()['choices'][0]['message']
+             items=_parse_items(msg.get('content')) or _parse_items(msg.get('reasoning'))
+             if items is None:
+                 # 明确无文字
+                 if (msg.get('content') or '').strip()=='[]':
+                     return {'ok':True,'items':[],'method':f'vision-{name}:{model}','ms':round((time.time()-t0)*1000),'note':'图中未识别到文字'}
+                 errors.append(f'{name}:无有效JSON'); continue
+             return {'ok':True,'items':items,'method':f'vision-{name}:{model}','ms':round((time.time()-t0)*1000)}
+         except Exception as e:
+             errors.append(f'{name}:{str(e)[:70]}')
+    raise RuntimeError('视觉通道限速/不可用，请隔1分钟点漫画翻译重试（'+'; '.join(errors[:5])+'）')
+
+def translate_google(text, source='auto', target='zh-CN'):
+    r = SESSION.get('https://translate.googleapis.com/translate_a/single', params={'client': 'gtx', 'sl': source, 'tl': target, 'dt': 't', 'q': text}, timeout=8)
+    r.raise_for_status()
+    data = r.json()
+    return ''.join(seg[0] for seg in data[0] if seg and seg[0])
+
+def translate_mymemory(text, source='ja', target='zh-CN'):
+    src = 'ja' if source in ('auto', '') else source
+    r = SESSION.get('https://api.mymemory.translated.net/get', params={'q': text, 'langpair': f'{src}|{target}'}, timeout=8)
+    r.raise_for_status()
+    return r.json()['responseData']['translatedText']
+
+def _ai_chat(url, model, messages, timeout=28):
+    r = SESSION.post(url, json={'model': model, 'messages': messages, 'temperature': 0.2},
+                      headers={'Content-Type': 'application/json', 'User-Agent': 'manga-translate/1.0'},
+                      timeout=timeout)
+    r.raise_for_status()
+    content = r.json()['choices'][0]['message']['content'].strip()
+    if not content:
+        raise ValueError('empty ai reply')
+    return content
+
+def translate_ai_batch(texts, source='auto', target='zh-CN', expert='通用'):
+    """整批一次AI请求(编号对齐),逐家轮换;全挂抛错由调用方切谷歌。"""
+    tgt = LANG_NAMES.get(target, target)
+    numbered = '\n'.join(f'{i + 1}. {t}' for i, t in enumerate(texts))
+    messages = [
+        {'role': 'system', 'content': f'You are a professional {expert} translator. Translate each numbered line into {tgt} naturally and accurately, preserving tone, names, honorifics and context across lines. Do not add or omit meaning. Output ONLY the same numbered lines with translations, one per line, no explanation.'},
+        {'role': 'user', 'content': numbered},
+    ]
+    def try_one(prov):
+        name, url, model = prov
+        out = _ai_chat(url, model, messages, timeout=22)
+        lines = []
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if not ln: continue
+            head, sep, rest = ln.partition('. ')
+            lines.append(rest.strip() if sep and head.isdigit() else ln)
+        lines = lines[:len(texts)]
+        if len(lines) < len(texts) or not all(lines): raise ValueError(f'incomplete {len(lines)}/{len(texts)}')
+        # 准确率校验:译中须含中文、长度比合理、非原文照抄
+        for src, dst in zip(texts, lines):
+            if target.startswith('zh') and len(src) > 12 and not re.search(r'[\u4e00-\u9fff]', dst): raise ValueError('no chinese in result')
+            if len(src) > 20 and dst.strip() == src.strip(): raise ValueError('copied source')
+            if len(dst) > len(src) * 3 + 60: raise ValueError('result too long')
+        return lines, f'ai-{name}:{model}'
+    errors = []
+    # 前两家并行竞速先到先得,慢家不拖;都挂再逐家轮换
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [ex.submit(try_one, prov) for prov in AI_PROVIDERS[:2]]
+        for f in as_completed(futs):
+            try: return f.result()
+            except Exception as e: errors.append(str(e)[:80])
+    for prov in AI_PROVIDERS[2:]:
+        try: return try_one(prov)
+        except Exception as e: errors.append(f'{prov[0]}: {str(e)[:80]}')
+    raise RuntimeError('; '.join(errors))
+
+def _google_joined(texts, source, target):
+    # 多句拼一次请求(@@@分隔,实测对齐),10句1请求省9次往返;对不齐抛错走逐句
+    joined='\n@@@\n'.join(texts)
+    out=translate_google(joined, source, target)
+    parts=[x.strip() for x in out.split('@@@')]
+    if len(parts)!=len(texts) or not all(parts): raise ValueError('joined misalign')
+    return parts
+def _google_many(texts, source, target):
+    """谷歌批量:优先拼批一次请求,失败逐句并发重试再切MyMemory/AI。"""
+    def one(t):
+        for attempt in range(2):
+            try: return translate_google(t, source, target)
+            except Exception:
+                if attempt:
+                    try: return translate_mymemory(t, source, target)
+                    except Exception:
+                        if argos_available():
+                            try: return argos_translate_batch([t], source, target)[0]
+                            except Exception: pass
+                        return translate_ai_batch([t], source, target)[0][0]
+                time.sleep(0.25)
+    if len(texts) == 1: return [one(texts[0])]
+    if sum(len(t) for t in texts) < 1800 and not any('@@@' in t for t in texts):
+        try: return _google_joined(texts, source, target)
+        except Exception: pass
+    with ThreadPoolExecutor(max_workers=min(10, len(texts))) as ex:
+        return list(ex.map(one, texts))
+
+def _route(text, expert, fine):
+    """智能路由:短句谷歌快,长句/漫画小说AI准。"""
+    if fine or expert in ('漫画', '小说'): return 'ai'
+    return 'ai' if len(text) > 120 else 'google'  # 中句谷歌又快又准,长句才AI(实测批量10句11s->谷歌)
+
+def translate_batch(texts, source='auto', target='zh-CN', engine='auto', expert='通用', fine=False):
+    t0 = time.time(); texts = [str(t) for t in texts]
+    # 去重+服务端缓存:重复句只译一次,命中零耗时
+    uniq = list(dict.fromkeys(' '.join(t.split()) for t in texts)); result = {}; miss = []
+    for t in uniq:
+        if target.startswith('zh') and re.fullmatch(r'[\u4e00-\u9fff\s\d，。！？、；：「」『』（）·…—-]+', t or ' '):
+            result[t] = t; continue  # 已是中文不译,省请求防改写
+        v = cache_get(_ck(t, source, target, expert if (engine=='ai' or fine) else ('argos' if engine in ('argos','libre','libretranslate','offline') else 'x')))
+        if v is not None: result[t] = v
+        else: miss.append(t)
+    methods = []
+    if miss:
+        if engine in ('argos', 'libre', 'libretranslate', 'offline'):
+            groups = {'argos': miss}
+        elif engine == 'ai' or fine:
+            groups = {'ai': miss, 'google': []}
+        elif engine in ('google', 'mymemory'):
+            groups = {'ai': [], 'google': miss}
+        else:  # auto/smart 智能分流,两路并行
+            groups = {'ai': [t for t in miss if _route(t, expert, fine) == 'ai'],
+                      'google': [t for t in miss if _route(t, expert, fine) != 'ai']}
+        def run_ai(ts):
+            try:
+                res, method = translate_ai_batch(ts, source, target, expert); return res, method
+            except Exception as e:
+                return _google_many(ts, source, target), f'fallback:google({str(e)[:60]})'
+        def run_g(ts):
+            if engine == 'mymemory':
+                with ThreadPoolExecutor(max_workers=min(8, len(ts))) as ex:
+                    return list(ex.map(lambda t: translate_mymemory(t, source, target), ts)), 'mymemory'
+            return _google_many(ts, source, target), 'google'
+        def run_argos(ts):
+            try:
+                if not argos_available(): raise RuntimeError('argos model not on this carrier')
+                return argos_translate_batch(ts, source, target), 'argos-offline'
+            except Exception as e:
+                return _google_many(ts, source, target), f'fallback:google({str(e)[:60]})'
+        def run_job(kv):
+            return run_ai(kv[1]) if kv[0] == 'ai' else (run_argos(kv[1]) if kv[0] == 'argos' else run_g(kv[1]))
+        jobs = [(k, v) for k, v in groups.items() if v]
+        if len(jobs) == 2:
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                outs = list(ex.map(run_job, jobs))
+        else:
+            outs = [run_job(jobs[0])]
+        for (kind, ts), (res, method) in zip(jobs, outs):
+            methods.append(method)
+            for t, v in zip(ts, res):
+                result[t] = v; cache_put(_ck(t, source, target, expert if (engine=='ai' or fine) else ('argos' if engine in ('argos','libre','libretranslate','offline') else 'x')), v)
+    res = [result.get(t, t) for t in texts]
+    method = '+'.join(methods) if methods else 'cache'
+    return {'translations': res, 'translated': res[0] if res else '',
+            'engine': 'ai' if any(m.startswith('ai-') for m in methods) else ('argos' if any(m.startswith('argos') for m in methods) else ('cache' if not methods else 'google')),
+            'method': method, 'source': source, 'target': target,
+            'cached': len(uniq) - len(miss), 'ms': round((time.time() - t0) * 1000),
+            'note': f'智能路由({method}),{round((time.time()-t0)*1000)}ms'}
+
+def translate(text, source='auto', target='zh-CN', engine='google', expert='通用', fine=False):
+    return translate_batch([text], source, target, engine, expert, fine)
+
+def ocr_image(raw):
+    try:
+        import numpy as np
+        import cv2
+        from rapidocr_onnxruntime import RapidOCR
+    except Exception as e:
+        raise RuntimeError(f'OCR dependencies unavailable on this carrier: {e}')
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise ValueError('invalid image')
+    result, _ = RapidOCR()(img)
+    lines = [{'box': [[float(x), float(y)] for x, y in box], 'text': text, 'score': float(score)} for box, text, score in (result or [])]
+    return {'lines': lines, 'text': '\n'.join(x['text'] for x in lines)}
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Methods', 'GET,POST,OPTIONS')
+        self.end_headers()
+        self.wfile.write(body)
+    def do_OPTIONS(self):
+        self._send(200, {'ok': True})
+    def do_GET(self):
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if u.path in ('/', '/health'):
+            self._send(200, {'ok': True, 'service': 'manga-translate', 'carrier': CARRIER, 'endpoints': ['/health', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/libretranslate/languages', '/libretranslate/detect'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE)})
+        elif u.path in ('/libretranslate/languages', '/languages'):
+            self._send(200, libre_languages())
+        elif u.path == '/translate' and q.get('text'):
+            try:
+                self._send(200, translate(q['text'], q.get('source', 'auto'), q.get('target', 'zh-CN'), q.get('engine', 'google'), q.get('expert', '通用'), q.get('fine') in ('1', 'true')))
+            except Exception as e:
+                self._send(502, {'ok': False, 'error': str(e)})
+        else:
+            self._send(404, {'ok': False, 'error': 'not found'})
+    def do_POST(self):
+        u = urlparse(self.path)
+        length = int(self.headers.get('Content-Length') or 0)
+        raw = self.rfile.read(length) if length else b''
+        try:
+            data = json.loads(raw or b'{}')
+        except Exception:
+            data = {}
+        try:
+            if u.path in ('/libretranslate/translate',) or (u.path == '/translate' and 'q' in data):
+                if 'q' not in data:
+                    self._send(400, {'error': 'q required'}); return
+                self._send(200, libre_translate(data['q'], data.get('source', 'auto'), data.get('target', 'zh')))
+            elif u.path in ('/libretranslate/detect', '/detect'):
+                self._send(200, libre_detect(data.get('q', '')))
+            elif u.path == '/translate':
+                texts = data.get('texts') or ([data['text']] if data.get('text') else None)
+                if not texts:
+                    self._send(400, {'ok': False, 'error': 'text/texts required'}); return
+                self._send(200, translate_batch(texts, data.get('source', 'auto'), data.get('target', 'zh-CN'), data.get('engine', 'auto'), data.get('expert', '通用'), bool(data.get('fine'))))
+            elif u.path in ('/ocr', '/manga'):
+                result = manga_translate(data.get('image_b64') or data.get('image_base64'), data.get('image_url'), data.get('source', 'auto'), data.get('target', 'zh-CN'))
+                self._send(200, result)
+            else:
+                self._send(404, {'ok': False, 'error': 'not found'})
+        except RuntimeError as e:
+            self._send(503, {'ok': False, 'error': str(e)})
+        except Exception as e:
+            self._send(500, {'ok': False, 'error': str(e)})
+    def log_message(self, *args):
+        pass
+
+if __name__ == '__main__':
+    from http.server import ThreadingHTTPServer
+    ThreadingHTTPServer(('0.0.0.0', int(os.environ.get('PORT', '8000'))), Handler).serve_forever()
