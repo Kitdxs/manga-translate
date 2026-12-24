@@ -603,16 +603,16 @@ def _parse_vision_ocr(content):
 # 降级为可选备用(不删)。Solar只做文本翻译,不参与看图。密钥只读服务器环境变量
 # ZAI_API_KEY/GEMINI_API_KEY,绝不进脚本/前端/日志/健康接口(只报configured布尔)。
 # 无密钥时对应通道静默跳过,行为与V5.3一致,不报错。
-_ZHIPU_SEM=threading.BoundedSemaphore(max(1,int(os.environ.get('ZAI_CONCURRENCY','1'))))
-_GEMINI_SEM=threading.BoundedSemaphore(max(1,int(os.environ.get('GEMINI_CONCURRENCY','1'))))
+_ZHIPU_SEM=threading.BoundedSemaphore(max(1,int(os.environ.get('ZAI_CONCURRENCY','2'))))
+_GEMINI_SEM=threading.BoundedSemaphore(max(1,int(os.environ.get('GEMINI_CONCURRENCY','2'))))
 _CHAN_GATE_LOCK=threading.Lock(); _CHAN_LAST_CALL={}
 def _env_key(name):
     v=(os.environ.get(name) or '').strip()
     return v or None
 def _channel_snapshot():
     return {
-      'gemini':{'configured':bool(_env_key('GEMINI_API_KEY')),'model':os.environ.get('GEMINI_MODEL','gemini-3.8-flash'),'role':'primary','concurrency':max(1,int(os.environ.get('GEMINI_CONCURRENCY','1')))},
-      'zhipu':{'configured':bool(_env_key('ZAI_API_KEY')),'model':os.environ.get('ZAI_MODEL','glm-4.6v-flash'),'role':'backup','concurrency':max(1,int(os.environ.get('ZAI_CONCURRENCY','1'))),'image_compress':os.environ.get('ZAI_IMAGE_COMPRESS','1')!='0','image_max_edge':int(os.environ.get('ZAI_IMAGE_MAX_EDGE','1536'))},
+      'gemini':{'configured':bool(_env_key('GEMINI_API_KEY')),'model':os.environ.get('GEMINI_MODEL','gemini-3.8-flash'),'role':'primary','concurrency':max(1,int(os.environ.get('GEMINI_CONCURRENCY','2')))},
+      'zhipu':{'configured':bool(_env_key('ZAI_API_KEY')),'model':os.environ.get('ZAI_MODEL','glm-4.6v-flash'),'role':'backup','concurrency':max(1,int(os.environ.get('ZAI_CONCURRENCY','2'))),'image_compress':os.environ.get('ZAI_IMAGE_COMPRESS','1')!='0','image_max_edge':int(os.environ.get('ZAI_IMAGE_MAX_EDGE','1536'))},
       'dots.mocr':{'configured':True,'role':'fast-ocr'},
       'local-ocr':{'configured':True,'role':'offline-fallback','note':'需载体装有rapidocr/opencv,无依赖时自动跳过'},
       'legacy-pool':{'configured':True,'role':'optional-backup','providers':[p[0] for p in VISION_PROVIDERS]},
@@ -681,7 +681,7 @@ def _zhipu_ocr_items(image_b64,mime,timeout=16):
     if not _ZHIPU_SEM.acquire(timeout=max(1,timeout)):
         raise VisionUnavailable('智谱通道队列忙（单路串行）',retry_after=15,detail={'provider':'zhipu','queue_busy':True})
     try:
-        _chan_spacing('zhipu',float(os.environ.get('ZAI_MIN_INTERVAL','1.0')))
+        _chan_spacing('zhipu',float(os.environ.get('ZAI_MIN_INTERVAL','0.4')))
         base=(os.environ.get('ZAI_BASE_URL') or 'https://open.bigmodel.cn/api/paas/v4').rstrip('/')
         r=SESSION.post(base+'/chat/completions',json={
             'model':os.environ.get('ZAI_MODEL','glm-4.6v-flash'),
@@ -708,11 +708,12 @@ def _gemini_ocr_items(image_b64,mime,timeout=16):
     if not key: return None  # 未配置:静默跳过
     cool=_chan_cooling('gemini')
     if cool>0: raise VisionUnavailable(f'Gemini通道冷却中，约{cool}秒后恢复',retry_after=cool,detail={'provider':'gemini','status':429})
+    image_b64,mime,_shrink_note=_zhipu_shrink_image(image_b64,mime)  # V5.4.2 Gemini同样压缩
     if not _GEMINI_SEM.acquire(timeout=max(1,timeout)):
         raise VisionUnavailable('Gemini通道队列忙',retry_after=15,detail={'provider':'gemini','queue_busy':True})
     try:
         # 限速间隔:智谱429后不立即转发冲击Gemini,按间隔排队;同图去重由入口任务锁保证
-        _chan_spacing('gemini',float(os.environ.get('GEMINI_MIN_INTERVAL','2.0')))
+        _chan_spacing('gemini',float(os.environ.get('GEMINI_MIN_INTERVAL','0.3')))
         model=os.environ.get('GEMINI_MODEL','gemini-3.8-flash')
         base=(os.environ.get('GEMINI_BASE_URL') or 'https://generativelanguage.googleapis.com/v1beta').rstrip('/')
         r=SESSION.post(f'{base}/models/{model}:generateContent',json={
@@ -757,7 +758,7 @@ def _finish_ocr(ocr_items,method,source,target,series_id,chapter_id,page_id,page
         return {'ok':True,'items':[],'no_text':True,'method':method,'ms':round((time.time()-t0)*1000),'note':'图中未识别到文字','fallback_reason':fallback_reason,'context':ctx_meta}
     tr=translate_batch([i['text'] for i in ocr_items],source,target,'ai','漫画',True,ctx_prompt,ctx_meta.get('fingerprint',''))
     items=[{'text':i['text'],'translation':v,'box':i['box']} for i,v in zip(ocr_items,tr['translations'])]
-    items=[i for i in items if i['translation'] and i['translation']!=i['text']]
+    items=[i for i in items if i['translation'] and i['translation']!=i['text'] and not re.search(r'[\u0400-\u04ff]',i['translation'])]  # V5.4.2西里尔乱码过滤
     if not items: return None
     fx,vio=_CONTEXT.enforce(series_id,items)
     _CONTEXT.append_page(series_id,chapter_id,page_id,page_index if isinstance(page_index,int) else None,items)
@@ -783,33 +784,40 @@ def _manga_translate_inner(image_b64=None,image_url=None,source='auto',target='z
     tgt=LANG_NAMES.get(target,target)
     _ctx_prompt,_ctx_meta=_ctx_prepare(series_id,chapter_id,page_id,page_index,glossary,context)
     _dots_fallback=''; _chan_notes=[]
-    # V5.4.1独立通道优先(配了密钥才启用;未配静默跳过不报错):Gemini主 -> 智谱备(压缩提速)
-    for _chan_name,_chan_fn,_chan_method in (('gemini',_gemini_ocr_items,'vision-ocr-gemini:'+os.environ.get('GEMINI_MODEL','gemini-3.8-flash')),
-                                              ('zhipu',_zhipu_ocr_items,'vision-ocr-zhipu:'+os.environ.get('ZAI_MODEL','glm-4.6v-flash'))):
-        if not _env_key('ZAI_API_KEY' if _chan_name=='zhipu' else 'GEMINI_API_KEY'): continue
-        if time.time()-t0>38: _chan_notes.append(_chan_name+':总预算不足跳过'); break
+    # V5.4.2并行竞速:Gemini/智谱/dots同时跑,先出可用译文先返回(旧串行逻辑保留在下方降级链)
+    from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _asc
+    def _race_chan(name,fn,method):
+        _t=time.time()
         try:
-            _ocr=_chan_fn(image_b64,mime,timeout=16)
-            _done=_finish_ocr(_ocr,_chan_method,source,target,series_id,chapter_id,page_id,page_index,_ctx_prompt,_ctx_meta,t0,'; '.join(_chan_notes))
-            if _done: return _done
-            _chan_notes.append(_chan_name+':未返回可用文本/译文')
-        except Exception as _chan_exc:
-            _chan_notes.append(_chan_name+': '+_redact(_chan_exc))
-    if _chan_notes: _dots_fallback='独立通道: '+'; '.join(_chan_notes)[:240]
-    try:  # 快链路:dots.mocr识别+坐标 -> 现有智能批量翻译(Solar优先);失败落回视觉轮换
-        _ocr=_dots_ocr_items(image_b64,mime)
-        if not _ocr: _dots_fallback='dots OCR未返回可用文本/坐标'
-        if _ocr:
-            _tr=translate_batch([i['text'] for i in _ocr],source,target,'ai','漫画',True,_ctx_prompt,_ctx_meta.get('fingerprint',''))
-            _items=[{'text':i['text'],'translation':t,'box':i['box']} for i,t in zip(_ocr,_tr['translations'])]
-            _items=[i for i in _items if i['translation'] and i['translation']!=i['text']]
-            if _items:
-                _fx,_vio=_CONTEXT.enforce(series_id,_items)
-                _CONTEXT.append_page(series_id,chapter_id,page_id,page_index if isinstance(page_index,int) else None,_items)
-                return {'ok':True,'items':_items,'method':'ocr-dots.mocr+'+str(_tr.get('method')),'ms':round((time.time()-t0)*1000),'context':dict(_ctx_meta,glossary_fixed=_fx,glossary_violations=_vio)}
-            _dots_fallback='dots OCR识别到文字，但Solar未产生可用译文'
-    except Exception as _dots_exc:
-        _dots_fallback=(_dots_fallback+' | ' if _dots_fallback else '')+'dots OCR异常: '+str(_dots_exc)[:180]
+            ocr=fn(image_b64,mime,timeout=14)
+            done=_finish_ocr(ocr,method,source,target,series_id,chapter_id,page_id,page_index,_ctx_prompt,_ctx_meta,t0,'')
+            return name,done,round((time.time()-_t)*1000),'' if done else '未返回可用文本/译文'
+        except Exception as e:
+            return name,None,round((time.time()-_t)*1000),_redact(e)
+    def _race_dots():
+        _t=time.time()
+        try:
+            ocr=_dots_ocr_items(image_b64,mime)
+            done=_finish_ocr(ocr,'ocr-dots.mocr',source,target,series_id,chapter_id,page_id,page_index,_ctx_prompt,_ctx_meta,t0,'')
+            return 'dots',done,round((time.time()-_t)*1000),'' if done else '未返回可用文本/译文'
+        except Exception as e:
+            return 'dots',None,round((time.time()-_t)*1000),_redact(e)
+    _jobs=[]
+    if _env_key('GEMINI_API_KEY'): _jobs.append(lambda:_race_chan('gemini',_gemini_ocr_items,'vision-ocr-gemini:'+os.environ.get('GEMINI_MODEL','gemini-3.8-flash')))
+    if _env_key('ZAI_API_KEY'): _jobs.append(lambda:_race_chan('zhipu',_zhipu_ocr_items,'vision-ocr-zhipu:'+os.environ.get('ZAI_MODEL','glm-4.6v-flash')))
+    _jobs.append(_race_dots)
+    _ex=_TPE(max_workers=len(_jobs))
+    try:
+        for _f in _asc([_ex.submit(j) for j in _jobs],timeout=40):
+            try: _n,_done,_ms,_err=_f.result()
+            except Exception as _e: _chan_notes.append('race:'+_redact(_e)); continue
+            _chan_notes.append(f'{_n}:{_ms}ms'+((': '+_err) if _err else ':ok'))
+            if _done:
+                _done['fallback_reason']='竞速 '+' | '.join(_chan_notes)[:240]
+                _ex.shutdown(wait=False); return _done
+    finally:
+        _ex.shutdown(wait=False)
+    if _chan_notes: _dots_fallback='竞速全失败: '+'; '.join(_chan_notes)[:240]
     prompt=('Read all visible manga text, including speech bubbles, captions and sound effects. '
             'Do NOT translate. Return ONLY JSON array: [{\"text\":\"exact original text\",\"box\":[x1,y1,x2,y2]}]. '
             'Coordinates normalized 0-1000 relative to image width and height. One item per text region; tight boxes. '
@@ -1317,7 +1325,7 @@ class Handler(BaseHTTPRequestHandler):
             if body is None: self._send(404, {'ok': False, 'error': 'reader asset not found'})
             else: self._send_raw(200, body, READER_TYPES.get(name,'application/octet-stream'))
         elif u.path in ('/', '/health'):
-            self._send(200, {'ok': True, 'service': 'manga-translate', 'carrier': CARRIER, 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/libretranslate/languages', '/libretranslate/detect', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives','glossary','format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'version':'5.4.1', 'vision_health':_vh_snapshot(), 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
+            self._send(200, {'ok': True, 'service': 'manga-translate', 'carrier': CARRIER, 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/libretranslate/languages', '/libretranslate/detect', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives','glossary','format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'version':'5.4.2', 'vision_health':_vh_snapshot(), 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
         elif u.path in ('/v1/models', '/models'):
             self._send(200, {'object': 'list', 'data': [{'id': 'xiaoman-smart', 'object': 'model', 'owned_by': 'xiaoman'}]})
         elif u.path in ('/libretranslate/languages', '/languages'):
