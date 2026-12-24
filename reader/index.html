@@ -1,36 +1,85 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#10131c"><title>小满漫画阅读器 V5.2</title>
+<meta name="theme-color" content="#0b0e1a"><title>小满漫画阅读器 V5.2</title>
 <link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:linear-gradient(160deg,#141a2e,#0c0f18 60%,#1a1226);color:#f2f4ff;min-height:100dvh}
-.glass{background:rgba(255,255,255,.09);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid rgba(255,255,255,.18);border-radius:20px;box-shadow:0 8px 32px rgba(0,0,0,.35)}
-header{position:sticky;top:env(safe-area-inset-top);z-index:5;margin:10px;padding:12px 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-header b{font-size:17px;margin-right:auto}button,label.btn{border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.12);color:#fff;border-radius:999px;padding:9px 14px;font-size:14px;cursor:pointer}
-button:active{transform:scale(.96)}button.on{background:#5b8cff}input[type=file]{display:none}input.txt{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:#fff;border-radius:999px;padding:8px 12px;font-size:13px;width:110px}details{width:100%;font-size:13px}details .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-main{padding:0 10px calc(30px + env(safe-area-inset-bottom))}#stage{position:relative;margin:0 auto;max-width:860px;min-height:40dvh;display:flex;align-items:center;justify-content:center;overflow:hidden}
-#stage img{width:100%;display:block}.bubble{position:absolute;background:rgba(255,255,255,.94);color:#111;border-radius:12px;padding:4px 6px;font-size:clamp(11px,2.6vw,17px);line-height:1.25;text-align:center;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.25)}
-#empty{padding:60px 20px;text-align:center;color:#c8cdea}#thumbs{display:flex;gap:8px;overflow-x:auto;padding:10px 2px}
-.thumb{flex:0 0 64px;aspect-ratio:3/4;border-radius:12px;overflow:hidden;position:relative;border:2px solid transparent;cursor:pointer;background:#222}
-.thumb img{width:100%;height:100%;object-fit:cover}.thumb.cur{border-color:#5b8cff}.thumb span{position:absolute;left:0;right:0;bottom:0;font-size:10px;text-align:center;background:rgba(0,0,0,.55);padding:2px}
-#panel{margin:10px auto;max-width:860px;padding:14px}#panel h3{margin:0 0 8px;font-size:15px}
-.row{border-top:1px solid rgba(255,255,255,.12);padding:8px 0;font-size:14px}.row small{color:#aeb6d8}
-#status{font-size:13px;color:#c8cdea;width:100%}#timings{font-size:13px;color:#9fe8c1;white-space:pre-wrap}
+:root{--bg1:#131a33;--bg2:#0b0e1a;--bg3:#1d1230;--tx:#f4f6ff;--mut:#aeb6d8;--acc:#5b8cff;--acc2:#b45bff;--glass:rgba(255,255,255,.09);--line:rgba(255,255,255,.16)}
+@media(prefers-color-scheme:light){body:not(.dark){--bg1:#dfe8ff;--bg2:#f4f6ff;--bg3:#f3e6ff;--tx:#141a2e;--mut:#5a6488;--glass:rgba(255,255,255,.55);--line:rgba(20,26,46,.14)}}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,system-ui,"PingFang SC",sans-serif;color:var(--tx);min-height:100dvh;
+background:radial-gradient(120% 60% at 15% 0%,var(--bg1),transparent),radial-gradient(120% 60% at 90% 100%,var(--bg3),transparent),var(--bg2)}
+.glass{background:var(--glass);backdrop-filter:blur(20px) saturate(1.6);-webkit-backdrop-filter:blur(20px) saturate(1.6);
+border:1px solid var(--line);border-radius:22px;box-shadow:0 10px 36px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.25)}
+header{position:sticky;top:calc(8px + env(safe-area-inset-top));z-index:6;margin:8px 10px 0;padding:10px 12px}
+.hrow{display:flex;gap:8px;align-items:center}
+.logo{width:38px;height:38px;border-radius:11px;flex:0 0 auto;box-shadow:0 4px 14px rgba(91,140,255,.45)}
+.htitle{margin-right:auto;line-height:1.15}.htitle b{font-size:16px;display:block}
+.htitle small{color:var(--mut);font-size:11px}
+button,label.btn{border:1px solid var(--line);background:var(--glass);color:var(--tx);border-radius:999px;
+padding:9px 14px;font-size:14px;cursor:pointer;transition:transform .15s,background .15s}
+button:active,label.btn:active{transform:scale(.95)}
+button.on{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border-color:transparent}
+.primary{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;border-color:transparent;font-weight:600}
+input[type=file]{display:none}
+input.txt{background:var(--glass);border:1px solid var(--line);color:var(--tx);border-radius:999px;padding:8px 12px;font-size:13px;width:104px;outline:none}
+input.txt::placeholder{color:var(--mut)}
+details{margin-top:8px;font-size:13px}summary{color:var(--mut);cursor:pointer;padding:2px 0}
+details .row2{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px}
+#status{margin-top:8px;font-size:12.5px;color:var(--mut);display:flex;align-items:center;gap:6px}
+#status::before{content:"";width:7px;height:7px;border-radius:50%;background:#3ddc97;flex:0 0 auto;box-shadow:0 0 8px #3ddc97}
+main{padding:10px 10px calc(96px + env(safe-area-inset-bottom));max-width:900px;margin:0 auto}
+#stage{position:relative;margin:0 auto;min-height:46dvh;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:24px}
+#stage img{width:100%;display:block}
+.bubble{position:absolute;background:rgba(255,255,255,.95);color:#111;border-radius:12px;padding:4px 6px;
+font-size:clamp(11px,2.6vw,17px);line-height:1.25;text-align:center;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+#empty{padding:56px 24px;text-align:center;color:var(--mut)}
+#empty img{width:84px;height:84px;border-radius:22px;margin-bottom:14px;box-shadow:0 10px 30px rgba(91,140,255,.4)}
+#empty b{color:var(--tx);font-size:17px;display:block;margin-bottom:6px}
+#thumbs{display:flex;gap:8px;overflow-x:auto;padding:12px 2px 4px;scrollbar-width:none}
+#thumbs::-webkit-scrollbar{display:none}
+.thumb{flex:0 0 62px;aspect-ratio:3/4;border-radius:14px;overflow:hidden;position:relative;border:2px solid transparent;cursor:pointer;background:rgba(0,0,0,.25);transition:transform .15s}
+.thumb:active{transform:scale(.94)}.thumb img{width:100%;height:100%;object-fit:cover}
+.thumb.cur{border-color:var(--acc);box-shadow:0 0 0 3px rgba(91,140,255,.3)}
+.thumb span{position:absolute;left:0;right:0;bottom:0;font-size:10px;text-align:center;color:#fff;background:linear-gradient(transparent,rgba(0,0,0,.65));padding:10px 2px 3px}
+#panel{margin:12px auto 0;padding:14px 16px}
+#panel h3{margin:0 0 6px;font-size:15px;display:flex;align-items:center;gap:8px}
+#panel h3::before{content:"";width:8px;height:8px;border-radius:3px;background:linear-gradient(135deg,var(--acc),var(--acc2))}
+.row{border-top:1px solid var(--line);padding:9px 0;font-size:14px;line-height:1.45}
+.row small{color:var(--mut)}
+#timings{font-size:12.5px;color:#3ddc97;white-space:pre-wrap;margin-bottom:4px}
+nav{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:6;
+display:flex;gap:8px;align-items:center;padding:10px;max-width:880px;margin:0 auto}
+nav button{flex:1;padding:12px 6px;font-size:15px}
+nav #go{flex:1.4}
+#pageInfo{flex:0 0 auto;font-size:12px;color:var(--mut);min-width:52px;text-align:center}
 </style></head><body>
-<header class="glass"><b>小满漫画 V5.2</b>
-<label class="btn">导入图片<input id="files" type="file" accept="image/*" multiple></label>
-<button id="addUrl">图片链接</button><button id="go">译本页</button>
-<button id="toggle">译图</button><button id="prev">‹ 上页</button><button id="next">下页 ›</button>
-<input class="txt" id="series" placeholder="作品名"><input class="txt" id="chapter" placeholder="章节">
-<details><summary>术语表（整章上下文）</summary><div class="row"><input class="txt" id="termSrc" placeholder="原文名"><input class="txt" id="termDst" placeholder="统一译名"><button id="addTerm">加术语</button><span id="termList"></span></div></details>
-<div id="status">导入漫画图片或粘贴图片链接开始。翻译走现有三载体，下一页自动预翻译。</div></header>
+<header class="glass">
+<div class="hrow">
+<img class="logo" src="icon.svg" alt="">
+<div class="htitle"><b>小满漫画</b><small>阅读器 V5.2 · 三载体翻译</small></div>
+<label class="btn primary">导入<input id="files" type="file" accept="image/*" multiple></label>
+<button id="addUrl">链接</button>
+<button id="theme" aria-label="夜间切换">◐</button>
+</div>
+<details><summary>作品 / 章节 / 术语表（整章上下文）</summary>
+<div class="row2"><input class="txt" id="series" placeholder="作品名"><input class="txt" id="chapter" placeholder="章节">
+<input class="txt" id="termSrc" placeholder="原文名"><input class="txt" id="termDst" placeholder="统一译名">
+<button id="addTerm">加术语</button><span id="termList"></span></div></details>
+<div id="status">导入漫画图片或粘贴图片链接开始，下一页自动预翻译。</div>
+</header>
 <main>
-<div id="stage" class="glass"><div id="empty">还没有页面<br><small>支持多选导入整话图片</small></div></div>
+<div id="stage" class="glass"><div id="empty"><img src="icon.svg" alt=""><b>还没有页面</b>多选导入整话图片，或分享图片链接进来<br><small>左右滑动翻页 · 长按气泡看原文</small></div></div>
 <div id="thumbs"></div>
 <section id="panel" class="glass"><h3>结构化结果</h3><div id="timings"></div><div id="rows">暂无</div></section>
 </main>
+<nav class="glass">
+<button id="prev">‹ 上页</button><span id="pageInfo">0 / 0</span><button id="next">下页 ›</button>
+<button id="toggle">译图</button><button id="go" class="primary">译本页</button>
+</nav>
 <script>
+
 'use strict';
 const EPS=['https://manga-translate-pied.vercel.app','https://manga-translate-production.up.railway.app','https://manga-translate-w7vi.onrender.com'];
 const pages=[];let cur=-1,showTr=true;const cache=new Map(); // hash -> structured result (含 timings)
@@ -100,9 +149,9 @@ function renderThumbs(){$('thumbs').innerHTML=pages.map((p,i)=>'<div class="thum
 function render(){const p=pages[cur];if(!p)return;
   let html='<img src="'+p.src+'" alt="漫画页">';
   if(showTr&&p.result)p.result.translations.forEach(t=>{if(!t.bbox)return;const[x1,y1,x2,y2]=t.bbox;
-    html+='<div class="bubble" style="left:'+(x1/10)+'%;top:'+(y1/10)+'%;width:'+((x2-x1)/10)+'%;min-height:'+((y2-y1)/10)+'%">'+escapeHtml(t.translated)+'</div>'});
+    html+='<div class="bubble" title="'+escapeHtml(t.original)+'" style="left:'+(x1/10)+'%;top:'+(y1/10)+'%;width:'+((x2-x1)/10)+'%;min-height:'+((y2-y1)/10)+'%">'+escapeHtml(t.translated)+'</div>'});
   $('stage').innerHTML=html;
-  status('第 '+(cur+1)+' / '+pages.length+' 页 · '+p.state+(p.error?' · '+p.error:'')+(pages[cur+1]?' · 下一页:'+pages[cur+1].state:''));
+  $('pageInfo').textContent=(cur+1)+' / '+pages.length;status('第 '+(cur+1)+' / '+pages.length+' 页 · '+p.state+(p.error?' · '+p.error:'')+(pages[cur+1]?' · 下一页:'+pages[cur+1].state:''));
   if(p.result){const tm=p.result.timings;
     $('timings').textContent='耗时(ms) 总计:'+tm.total_ms+' 缓存命中:'+(tm.cache_hit?'是':'否')+
       ' 检测:'+fmt(tm.detect)+' OCR:'+fmt(tm.ocr)+' 翻译:'+fmt(tm.translate)+' 擦字:'+fmt(tm.inpaint)+' 排版:'+fmt(tm.typeset)+
@@ -125,4 +174,9 @@ stageEl.addEventListener('touchstart',e=>{_tx=e.touches[0].clientX},{passive:tru
 stageEl.addEventListener('touchend',e=>{if(_tx==null)return;const dx=e.changedTouches[0].clientX-_tx;_tx=null;
  if(Math.abs(dx)>60){dx<0?document.getElementById('next').click():document.getElementById('prev').click();}},{passive:true});
 stageEl.addEventListener('contextmenu',e=>{const b=e.target.closest&&e.target.closest('.bubble');if(b&&b.title){e.preventDefault();const o=b.textContent;b.textContent=b.title;setTimeout(()=>b.textContent=o,1600);}});
+
+$('theme').onclick=()=>{document.body.classList.toggle('dark');localStorage.setItem('xm_dark',document.body.classList.contains('dark')?'1':'')};
+if(localStorage.getItem('xm_dark'))document.body.classList.add('dark');
+let _lp=null;stageEl.addEventListener('touchstart',e=>{const b=e.target.closest&&e.target.closest('.bubble');if(b&&b.title){_lp=setTimeout(()=>{const o=b.textContent;b.textContent=b.title;setTimeout(()=>b.textContent=o,1600)},450)}},{passive:true});
+stageEl.addEventListener('touchend',()=>clearTimeout(_lp),{passive:true});
 </script></body></html>
