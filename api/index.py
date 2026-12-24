@@ -26,9 +26,7 @@ def app(environ, start_response):
         except ValueError:
             return send(400, {'ok': False, 'error': 'invalid Content-Length'})
     try:
-        if path == '/reader':
-            start_response('302 Found', [('Location','/reader/'),('Content-Length','0')]); return [b'']
-        if path.startswith('/reader/'):
+       if path.startswith('/reader'):
             name = path[len('/reader/'):] or 'index.html'
             body = reader_asset(name)
             if body is None: return send(404, {'ok': False, 'error': 'reader asset not found'})
