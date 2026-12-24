@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10131c"><title>小满漫画阅读器 V5.2</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon.svg">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:linear-gradient(160deg,#141a2e,#0c0f18 60%,#1a1226);color:#f2f4ff;min-height:100dvh}
+.glass{background:rgba(255,255,255,.09);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);border:1px solid rgba(255,255,255,.18);border-radius:20px;box-shadow:0 8px 32px rgba(0,0,0,.35)}
+header{position:sticky;top:env(safe-area-inset-top);z-index:5;margin:10px;padding:12px 14px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header b{font-size:17px;margin-right:auto}button,label.btn{border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.12);color:#fff;border-radius:999px;padding:9px 14px;font-size:14px;cursor:pointer}
+button:active{transform:scale(.96)}button.on{background:#5b8cff}input[type=file]{display:none}input.txt{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:#fff;border-radius:999px;padding:8px 12px;font-size:13px;width:110px}details{width:100%;font-size:13px}details .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+main{padding:0 10px calc(30px + env(safe-area-inset-bottom))}#stage{position:relative;margin:0 auto;max-width:860px;min-height:40dvh;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#stage img{width:100%;display:block}.bubble{position:absolute;background:rgba(255,255,255,.94);color:#111;border-radius:12px;padding:4px 6px;font-size:clamp(11px,2.6vw,17px);line-height:1.25;text-align:center;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+#empty{padding:60px 20px;text-align:center;color:#c8cdea}#thumbs{display:flex;gap:8px;overflow-x:auto;padding:10px 2px}
+.thumb{flex:0 0 64px;aspect-ratio:3/4;border-radius:12px;overflow:hidden;position:relative;border:2px solid transparent;cursor:pointer;background:#222}
+.thumb img{width:100%;height:100%;object-fit:cover}.thumb.cur{border-color:#5b8cff}.thumb span{position:absolute;left:0;right:0;bottom:0;font-size:10px;text-align:center;background:rgba(0,0,0,.55);padding:2px}
+#panel{margin:10px auto;max-width:860px;padding:14px}#panel h3{margin:0 0 8px;font-size:15px}
+.row{border-top:1px solid rgba(255,255,255,.12);padding:8px 0;font-size:14px}.row small{color:#aeb6d8}
+#status{font-size:13px;color:#c8cdea;width:100%}#timings{font-size:13px;color:#9fe8c1;white-space:pre-wrap}
+</style></head><body>
+<header class="glass"><b>小满漫画 V5.2</b>
+<label class="btn">导入图片<input id="files" type="file" accept="image/*" multiple></label>
+<button id="addUrl">图片链接</button><button id="go">译本页</button>
+<button id="toggle">译图</button><button id="prev">‹ 上页</button><button id="next">下页 ›</button>
+<input class="txt" id="series" placeholder="作品名"><input class="txt" id="chapter" placeholder="章节">
+<details><summary>术语表（整章上下文）</summary><div class="row"><input class="txt" id="termSrc" placeholder="原文名"><input class="txt" id="termDst" placeholder="统一译名"><button id="addTerm">加术语</button><span id="termList"></span></div></details>
+<div id="status">导入漫画图片或粘贴图片链接开始。翻译走现有三载体，下一页自动预翻译。</div></header>
+<main>
+<div id="stage" class="glass"><div id="empty">还没有页面<br><small>支持多选导入整话图片</small></div></div>
+<div id="thumbs"></div>
+<section id="panel" class="glass"><h3>结构化结果</h3><div id="timings"></div><div id="rows">暂无</div></section>
+</main>
+<script>
+'use strict';
+const EPS=['https://manga-translate-pied.vercel.app','https://manga-translate-production.up.railway.app','https://manga-translate-w7vi.onrender.com'];
+const pages=[];let cur=-1,showTr=true;const cache=new Map(); // hash -> structured result (含 timings)
+const $=id=>document.getElementById(id);
+// 整章上下文记忆(本地):作品术语表+章节相邻页对话,localStorage 持久;翻译后强制术语一致
+const CTX=JSON.parse(localStorage.getItem('xm_ctx')||'{"series":"","chapter":"","glossary":{},"pages":{}}');
+function saveCtx(){CTX.series=$('series').value.trim();CTX.chapter=$('chapter').value.trim();localStorage.setItem('xm_ctx',JSON.stringify(CTX));renderTerms()}
+function renderTerms(){$('termList').textContent=Object.entries(CTX.glossary).map(([k,v])=>k+'='+v.target).join('；')||'暂无术语'}
+$('series').value=CTX.series||'';$('chapter').value=CTX.chapter||'';
+$('series').onchange=saveCtx;$('chapter').onchange=saveCtx;
+$('addTerm').onclick=()=>{const a=$('termSrc').value.trim(),b=$('termDst').value.trim();if(a&&b){CTX.glossary[a]={target:b,aliases:(CTX.glossary[a]||{}).aliases||[]};$('termSrc').value='';$('termDst').value='';saveCtx()}};
+function ctxPrompt(idx){const parts=[];const g=Object.entries(CTX.glossary);
+  if(g.length)parts.push('作品术语表(冲突以此为准):'+g.map(([k,v])=>k+'='+v.target).join('; '));
+  [idx-1,idx+1].forEach(j=>{const pg=CTX.pages[CTX.series+'/'+CTX.chapter+'/'+j];
+    if(pg)parts.push((j<idx?'前一页':'后一页')+'已译对话,注意指代:'+pg.map(d=>d.original+'→'+d.translated).join('; '))});
+  return parts.join('\n').slice(0,3200)}
+function enforceGlossary(trs){let fixed=0;trs.forEach(t=>{Object.entries(CTX.glossary).forEach(([src,e])=>{
+  if(!t.original.includes(src)||t.translated.includes(e.target))return;
+  const hit=(e.aliases||[]).find(a=>a&&t.translated.includes(a));
+  if(hit){t.translated=t.translated.split(hit).join(e.target);fixed++}
+  else if(t.original.trim()===src){t.translated=e.target;fixed++}})});return fixed}
+renderTerms();
+function hash(s){let h=0x811c9dc5;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0}return 'fp'+h.toString(36)+'_'+s.length} // 图片指纹(FNV-1a全量+长度),命中缓存直接返回
+function detectLang(t){if(/[\u3040-\u30ff]/.test(t))return'ja';if(/[\uac00-\ud7af]/.test(t))return'ko';if(/[\u4e00-\u9fff]/.test(t))return'zh';return'en'}
+function toStructured(items,ms,method,cacheHit){
+  return {method:method||'',timings:{detect:null,ocr:null,translate:null,inpaint:null,typeset:null,cache_hit:!!cacheHit,total_ms:ms},
+    note:'三载体 /manga 为合并链路(dots OCR+翻译)，detect/ocr/translate 分段耗时上游未拆分，如实为 null；本地 v1 接口可拆分',
+    translations:(items||[]).map(i=>({original:i.text||i.original||'',translated:i.translation||i.translated||'',
+      language:i.language||detectLang(i.text||i.original||''),confidence:(i.confidence==null?null:i.confidence),
+      bbox:i.box||i.bbox||null}))};
+}
+async function callManga(page,idx){
+  const body=Object.assign(page.url?{image_url:page.url}:{image_b64:page.b64},{source:'auto',target:'zh-CN',series_id:CTX.series||undefined,chapter_id:CTX.chapter||undefined,page_id:'page_'+String(idx+1).padStart(3,'0'),page_index:idx,context:ctxPrompt(idx)||undefined,glossary:Object.keys(CTX.glossary).length?Object.fromEntries(Object.entries(CTX.glossary).map(([k,v])=>[k,v.target])):undefined}); // 三载体已部署上下文记忆;本地再强制术语一致
+  let err;
+  for(const ep of EPS){ // 三载体依次兜底,任一成功即用
+    try{const c=new AbortController();const t=setTimeout(()=>c.abort(),60000);
+      const r=await fetch(ep+'/manga',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:c.signal});
+      clearTimeout(t);const d=await r.json();if(r.ok&&d.ok)return d;err=new Error(d.error||('HTTP '+r.status));
+    }catch(e){err=e}
+  }throw err||new Error('三载体均不可用');
+}
+const queue=[];let running=0; // 队列:当前页优先,下一页预加载并行(并发2)
+function enqueue(idx,prio){const p=pages[idx];if(!p||p.state==='done'||p.state==='queued'||p.state==='running')return;
+  p.state='queued';queue.push({idx,prio:prio||0});queue.sort((a,b)=>b.prio-a.prio);pump();renderThumbs()}
+async function pump(){if(running>=2||!queue.length)return;running++;const{idx}=queue.shift();const p=pages[idx];p.state='running';renderThumbs();if(idx===cur)status('翻译第 '+(idx+1)+' 页…');
+  const t0=performance.now();
+  try{const key=hash(p.url||p.b64||'');
+    if(cache.has(key)){p.result=cache.get(key);p.result.timings.cache_hit=true;p.result.timings.total_ms=Math.round(performance.now()-t0)}
+    else{const d=await callManga(p,idx);p.result=toStructured(d.items,Math.round(performance.now()-t0),d.method,false);p.result.glossary_fixed=enforceGlossary(p.result.translations);CTX.pages[CTX.series+'/'+CTX.chapter+'/'+idx]=p.result.translations.map(t=>({original:t.original,translated:t.translated}));saveCtx();cache.set(key,p.result)}
+    p.state='done';
+  }catch(e){p.state='error';p.error=String(e.message||e)}
+  running--;renderThumbs();if(idx===cur)render();
+  enqueue(idx+1,1); // 预加载:当前页处理完/同时,下一页后台预检测+OCR+翻译入缓存
+  pump();}
+function status(s){$('status').textContent=s}
+function addPage(src,url,b64){pages.push({src,url,b64,state:'idle',result:null});if(cur<0)cur=0;renderThumbs();render()}
+$('files').onchange=e=>{[...e.target.files].forEach(f=>{const r=new FileReader();
+  r.onload=()=>addPage(r.result,null,String(r.result).split(',')[1]);r.readAsDataURL(f)});e.target.value=''};
+$('addUrl').onclick=()=>{const u=prompt('粘贴漫画图片链接');if(u)addPage(u.trim(),u.trim(),null)};
+$('go').onclick=()=>{if(cur>=0){enqueue(cur,10);enqueue(cur+1,1)}};
+$('toggle').onclick=()=>{showTr=!showTr;$('toggle').textContent=showTr?'译图':'原图';$('toggle').className=showTr?'on':'';render()};
+$('prev').onclick=()=>go(cur-1);$('next').onclick=()=>go(cur+1);
+function go(i){if(i<0||i>=pages.length)return;cur=i;renderThumbs();render();
+  if(pages[cur].state==='idle')enqueue(cur,10);enqueue(cur+1,1)} // 翻页即预加载下一页
+function renderThumbs(){$('thumbs').innerHTML=pages.map((p,i)=>'<div class="thumb'+(i===cur?' cur':'')+'" data-i="'+i+'"><img src="'+p.src+'"><span>'+(i+1)+' '+({idle:'未译',queued:'排队',running:'翻译中',done:'已译✓',error:'失败'})[p.state]+'</span></div>').join('');
+  document.querySelectorAll('.thumb').forEach(el=>el.onclick=()=>go(+el.dataset.i))}
+function render(){const p=pages[cur];if(!p)return;
+  let html='<img src="'+p.src+'" alt="漫画页">';
+  if(showTr&&p.result)p.result.translations.forEach(t=>{if(!t.bbox)return;const[x1,y1,x2,y2]=t.bbox;
+    html+='<div class="bubble" style="left:'+(x1/10)+'%;top:'+(y1/10)+'%;width:'+((x2-x1)/10)+'%;min-height:'+((y2-y1)/10)+'%">'+escapeHtml(t.translated)+'</div>'});
+  $('stage').innerHTML=html;
+  status('第 '+(cur+1)+' / '+pages.length+' 页 · '+p.state+(p.error?' · '+p.error:'')+(pages[cur+1]?' · 下一页:'+pages[cur+1].state:''));
+  if(p.result){const tm=p.result.timings;
+    $('timings').textContent='耗时(ms) 总计:'+tm.total_ms+' 缓存命中:'+(tm.cache_hit?'是':'否')+
+      ' 检测:'+fmt(tm.detect)+' OCR:'+fmt(tm.ocr)+' 翻译:'+fmt(tm.translate)+' 擦字:'+fmt(tm.inpaint)+' 排版:'+fmt(tm.typeset)+
+      (p.result.method?' · '+p.result.method:'');
+    $('rows').innerHTML=p.result.translations.length?p.result.translations.map(t=>
+      '<div class="row">'+escapeHtml(t.original)+' → <b>'+escapeHtml(t.translated)+'</b><br><small>语言 '+t.language+
+      ' · 置信度 '+(t.confidence==null?'上游未提供':t.confidence)+' · 坐标 '+(t.bbox?t.bbox.join(','):'无')+'</small></div>').join(''):'未识别到文字';
+  }else{$('timings').textContent='';$('rows').textContent=p.state==='error'?('失败:'+p.error):'点「译本页」开始'}
+}
+function fmt(v){return v==null?'未拆分':v}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+$('toggle').className='on';
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+// 分享导入: ?url= / ?text= 里的图片链接自动加入
+try{const q=new URLSearchParams(location.search);const shared=q.get('url')||((q.get('text')||'').match(/https?:\/\/\S+/)||[])[0];
+if(shared){addPage(shared,shared,null);}}catch(e){}
+
+let _tx=null;const stageEl=document.getElementById('stage');
+stageEl.addEventListener('touchstart',e=>{_tx=e.touches[0].clientX},{passive:true});
+stageEl.addEventListener('touchend',e=>{if(_tx==null)return;const dx=e.changedTouches[0].clientX-_tx;_tx=null;
+ if(Math.abs(dx)>60){dx<0?document.getElementById('next').click():document.getElementById('prev').click();}},{passive:true});
+stageEl.addEventListener('contextmenu',e=>{const b=e.target.closest&&e.target.closest('.bubble');if(b&&b.title){e.preventDefault();const o=b.textContent;b.textContent=b.title;setTimeout(()=>b.textContent=o,1600);}});
+</script></body></html>
