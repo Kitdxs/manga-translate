@@ -11,7 +11,8 @@ models = {
     'ja_en': 'https://argos-net.com/v1/translate-ja_en-1_1.argosmodel',
 }
 for pair, url in models.items():
-    data = urllib.request.urlopen(url, timeout=300).read()
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'})
+    data = urllib.request.urlopen(req, timeout=300).read()
     dest = f'/app/argos-models/{pair}'
     os.makedirs(dest, exist_ok=True)
     zipfile.ZipFile(io.BytesIO(data)).extractall(dest)
