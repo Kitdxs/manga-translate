@@ -1,7 +1,7 @@
 import base64, json, os, sys
 os.environ['CARRIER'] = 'vercel'
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'server.py'))
-from server import Handler, _JOBS, _job_submit, reader_asset, READER_TYPES, translate_batch, manga_translate, _ctx_prepare, _CONTEXT, AI_PROVIDERS, VISION_PROVIDERS, _CACHE, argos_available, libre_translate, libre_languages, libre_detect, openai_compat_translate, MAX_HTTP_BODY
+from server import Handler, _JOBS, _job_submit, reader_asset, READER_TYPES, translate_batch, manga_translate, _ctx_prepare, _CONTEXT, AI_PROVIDERS, VISION_PROVIDERS, _CACHE, argos_available, libre_translate, libre_languages, libre_detect, openai_compat_translate, MAX_HTTP_BODY, VisionUnavailable, _vh_snapshot
 from urllib.parse import parse_qs, urlparse
 
 def app(environ, start_response):
@@ -34,7 +34,7 @@ def app(environ, start_response):
             start_response('200 OK', [('Content-Type', READER_TYPES.get(name,'application/octet-stream')), ('Content-Length', str(len(body))), ('Cache-Control','public, max-age=300')])
             return [body]
         if path in ('/', '/health', '/api/index.py'):
-            return send(200, {'ok': True, 'service': 'manga-translate', 'carrier': 'vercel', 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives', 'glossary', 'format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
+            return send(200, {'ok': True, 'service': 'manga-translate', 'carrier': 'vercel', 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives', 'glossary', 'format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'version':'5.3.0', 'vision_health':_vh_snapshot(), 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
         if path in ('/v1/models', '/models'):
             return send(200, {'object': 'list', 'data': [{'id': 'xiaoman-smart', 'object': 'model', 'owned_by': 'xiaoman'}]})
         if path in ('/v1/chat/completions', '/chat/completions') and method == 'POST':
@@ -98,6 +98,8 @@ def app(environ, start_response):
                 return send(200, {'ok':True,'chapter':_CONTEXT.put_chapter(parts[0],parts[1] if len(parts)>1 else '',data.get('relations'),data.get('style'),data.get('summary')),'storage':getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
             return send(200, {'ok':True,'chapter':_CONTEXT.get_chapter(parts[0],parts[1] if len(parts)>1 else ''),'storage':getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
         return send(404, {'ok': False, 'error': 'not found', 'path': path})
+    except VisionUnavailable as e:
+        return send(503, {'ok': False, 'error': str(e), 'retry_after': e.retry_after, 'vision_unavailable': True, 'detail': e.detail})
     except RuntimeError as e:
         return send(503, {'ok': False, 'error': str(e)})
     except Exception as e:

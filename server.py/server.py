@@ -402,6 +402,73 @@ VISION_PROVIDERS=[
  ('ovh-qwen25vl','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','Qwen2.5-VL-72B-Instruct'),
  ('ovh-mistral','https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions','mistral-small-3.2-24b-instruct-2506'),
 ]
+
+# --- V5.3 视觉健康管理:429按Retry-After冷却+指数退避,503熔断,连续失败计数,
+# 成功渐进恢复权重;全不可用时不盲轮换,直接报等待秒数。全局视觉并发信号量(非图片并发):
+# 同一载体同时只放行有限视觉请求,防多图并发把免费额度瞬间打爆。Solar是文本模型,不在此池,不误判。
+import random as _random
+from email.utils import parsedate_to_datetime as _pdt
+_VISION_HEALTH={name:{'fail':0,'cool_until':0.0,'weight':1.0,'last_status':None,'last_error':''} for name,_,_ in VISION_PROVIDERS}
+_VISION_LOCK=threading.Lock()
+_VISION_SEM=threading.BoundedSemaphore(int(os.environ.get('VISION_CONCURRENCY','2')))
+_DOTS_HEALTH={'fail':0,'cool_until':0.0,'weight':1.0,'last_status':None,'last_error':''}
+class VisionUnavailable(RuntimeError):
+    """视觉全不可用:携带 retry_after 秒与结构化详情,客户端据此等待,不切载体重耗额度。"""
+    def __init__(self,msg,retry_after=60,detail=None):
+        super().__init__(msg); self.retry_after=int(max(1,retry_after)); self.detail=detail or {}
+def _retry_after_secs(headers,default=60):
+    try:
+        v=(headers or {}).get('Retry-After') or (headers or {}).get('retry-after')
+        if v is None: return default
+        v=str(v).strip()
+        if v.isdigit(): return max(1,min(3600,int(v)))
+        dt=_pdt(v)
+        if dt is not None:
+            import datetime as _dt
+            return max(1,min(3600,int(dt.timestamp()-time.time())))
+    except Exception: pass
+    return default
+def _vh_mark(name,status,headers=None,error=''):
+    """记录一次视觉结果。429:Retry-After或指数退避(30*2^fail,上限600)+抖动;503:熔断120s起指数;
+    其他失败:连续计数,3次起短冷却;成功:清零并渐进恢复权重。返回冷却秒数。"""
+    now=time.time()
+    with _VISION_LOCK:
+        h=_DOTS_HEALTH if name=='dots.mocr' else _VISION_HEALTH.setdefault(name,{'fail':0,'cool_until':0.0,'weight':1.0,'last_status':None,'last_error':''})
+        h['last_status']=status; h['last_error']=str(error or '')[:160]
+        if status==200:
+            h['fail']=0; h['cool_until']=0.0; h['weight']=min(1.0,h.get('weight',1.0)+0.25); return 0
+        h['fail']=h.get('fail',0)+1; h['weight']=max(0.05,h.get('weight',1.0)*0.5)
+        if status==429:
+            base=_retry_after_secs(headers,default=min(600,30*(2**min(h['fail']-1,4))))
+            cool=base+_random.uniform(0,min(10,base*0.1))
+        elif status==503:
+            cool=min(900,120*(2**min(h['fail']-1,3)))+_random.uniform(0,10)
+        elif status in (500,502,504) or status is None:
+            cool=min(300,20*(2**min(h['fail']-1,4))) if h['fail']>=2 else 0
+        else:
+            cool=30 if h['fail']>=3 else 0
+        if cool: h['cool_until']=max(h.get('cool_until',0),now+cool)
+        return int(cool)
+def _vh_available():
+    now=time.time()
+    with _VISION_LOCK:
+        return [pr for pr in VISION_PROVIDERS if _VISION_HEALTH[pr[0]]['cool_until']<=now]
+def _vh_snapshot():
+    now=time.time()
+    with _VISION_LOCK:
+        out={k:{'fail':v['fail'],'cooling':max(0,int(v['cool_until']-now)),'weight':round(v['weight'],2),'last_status':v['last_status']} for k,v in _VISION_HEALTH.items()}
+        out['dots.mocr']={'fail':_DOTS_HEALTH['fail'],'cooling':max(0,int(_DOTS_HEALTH['cool_until']-now)),'weight':round(_DOTS_HEALTH['weight'],2),'last_status':_DOTS_HEALTH['last_status']}
+        return out
+def _vh_wait_secs():
+    now=time.time(); waits=[]
+    with _VISION_LOCK:
+        for v in list(_VISION_HEALTH.values())+[_DOTS_HEALTH]:
+            if v['cool_until']>now: waits.append(v['cool_until']-now)
+    return int(min(waits)) if waits else 60
+# 同图任务锁:同图片指纹+语言+上下文指纹并发只跑一份,其余等待复用结果(全局URL/内容锁)
+_MANGA_LOCKS={}; _MANGA_LOCKS_GUARD=threading.Lock(); _MANGA_RESULT_CACHE=OrderedDict()
+def _manga_fingerprint(raw,source,target,ctx_fp):
+    return hashlib.sha256(raw).hexdigest()[:32]+'|'+str(source)+'>'+str(target)+'|'+str(ctx_fp or '')
 def _parse_items(content):
     if not content: return None
     m=re.search(r'\[.*\]',content,re.S)
@@ -463,9 +530,10 @@ def _img_dims(raw):
                 v=int.from_bytes(raw[21:25],'little'); return (v&0x3fff)+1,((v>>14)&0x3fff)+1
     except Exception: pass
     return None
-_DOTS_DOWN_UNTIL=[0]
+_DOTS_DOWN_UNTIL=[0]  # 兼容旧引用;V5.3以_DOTS_HEALTH冷却为准
 def _dots_ocr_items(image_b64,mime):
-    if time.time()<_DOTS_DOWN_UNTIL[0]: raise RuntimeError('dots.mocr circuit open')
+    _cool=max(0,int(_DOTS_HEALTH['cool_until']-time.time()))
+    if _cool>0: raise VisionUnavailable(f'dots.mocr 冷却中，约{_cool}秒后恢复',retry_after=_cool,detail={'provider':'dots.mocr','status':429})
     raw=base64.b64decode(image_b64, validate=True);
     if len(raw)>MAX_IMAGE_BYTES: raise ValueError('image too large')
     dims=_img_dims(raw)
@@ -475,8 +543,12 @@ def _dots_ocr_items(image_b64,mime):
         {'type':'image_url','image_url':{'url':'data:'+mime+';base64,'+image_b64}}]}],
         'temperature':0.1,'max_tokens':3000},
         headers={'Content-Type':'application/json','User-Agent':'manga-translate/1.0'},timeout=20)
-    if r.status_code==429: _DOTS_DOWN_UNTIL[0]=time.time()+600  # 匿名额度30/hr,熔断10分钟直走视觉轮换
-    r.raise_for_status()
+    if r.status_code in (429,503):
+        _c=_vh_mark('dots.mocr',r.status_code,r.headers)
+        _DOTS_DOWN_UNTIL[0]=_DOTS_HEALTH['cool_until']
+        raise VisionUnavailable(f'dots.mocr {r.status_code}，冷却约{_c}秒',retry_after=_c,detail={'provider':'dots.mocr','status':r.status_code})
+    if r.status_code>=400: _vh_mark('dots.mocr',r.status_code,r.headers)
+    r.raise_for_status(); _vh_mark('dots.mocr',200)
     content=r.json()['choices'][0]['message'].get('content') or ''
     m=re.search(r'\[.*\]',content,re.S)
     if not m: return None
@@ -522,7 +594,7 @@ def _parse_vision_ocr(content):
         out.append({'text':' '.join(text.split()),'box':box})
     return out or None
 
-def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN',series_id=None,chapter_id=None,page_id=None,page_index=None,glossary=None,context=None):
+def _manga_translate_inner(image_b64=None,image_url=None,source='auto',target='zh-CN',series_id=None,chapter_id=None,page_id=None,page_index=None,glossary=None,context=None):
     """AI视觉识别漫画气泡文字+位置+翻译。box为0-1000归一化坐标。"""
     t0=time.time()
     if not image_b64 and image_url:
@@ -561,7 +633,13 @@ def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN',s
             'Coordinates normalized 0-1000 relative to image width and height. One item per text region; tight boxes. '
             'Preserve original script exactly. Ignore logos, watermarks, page numbers and ads. If no text return [].')
     errors=[]; deadline=t0+40  # 总上限40s,限速快速失败不无限等
-    _rot=int(t0)%len(VISION_PROVIDERS); providers=VISION_PROVIDERS[_rot:]+VISION_PROVIDERS[:_rot]  # 轮换起点分摊限速
+    _avail=_vh_available()
+    if not _avail:
+        _w=_vh_wait_secs()
+        raise VisionUnavailable(f'视觉模型全部冷却中，约{_w}秒后自动恢复（dots: {_dots_fallback[:80]}）',retry_after=_w,detail={'vision_health':_vh_snapshot(),'fallback_reason':_dots_fallback})
+    # 健康权重排序:权重高优先,同权重轮换起点分摊;冷却中的不请求,不盲轮换烧额度
+    _rot=int(t0)%len(_avail); providers=_avail[_rot:]+_avail[:_rot]
+    providers=sorted(providers,key=lambda pr:-_VISION_HEALTH[pr[0]]['weight'])
     if True:
      for name,url,model in providers:
          remain=deadline-time.time()
@@ -572,14 +650,16 @@ def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN',s
                  {'type':'image_url','image_url':{'url':'data:'+mime+';base64,'+image_b64}}]}],
                  'temperature':0.1,'max_tokens':6000},
                  headers={'Content-Type':'application/json','User-Agent':'manga-translate/1.0'},timeout=max(3,min(16,remain)))
-             if r.status_code==429: errors.append(f'{name}:429限速'); continue
-             r.raise_for_status()
+             if r.status_code in (429,503):
+                 _c=_vh_mark(name,r.status_code,r.headers); errors.append(f'{name}:{r.status_code}冷却{_c}s'); continue
+             if r.status_code>=400: _vh_mark(name,r.status_code,r.headers)
+             r.raise_for_status(); _vh_mark(name,200)
              msg=r.json()['choices'][0]['message']
              ocr_items=_parse_vision_ocr(msg.get('content')) or _parse_vision_ocr(msg.get('reasoning'))
              if ocr_items is None:
                  if (msg.get('content') or '').strip()=='[]':
                      return {'ok':True,'items':[],'no_text':True,'method':f'vision-ocr-{name}:{model}','ms':round((time.time()-t0)*1000),'note':'图中未识别到文字','fallback_reason':_dots_fallback,'context':_ctx_meta}
-                 errors.append(f'{name}:无有效OCR JSON'); continue
+                 _vh_mark(name,502,error='无有效OCR JSON'); errors.append(f'{name}:无有效OCR JSON'); continue
              tr=translate_batch([i['text'] for i in ocr_items],source,target,'ai','漫画',True,_ctx_prompt,_ctx_meta.get('fingerprint',''))
              items=[{'text':i['text'],'translation':v,'box':i['box']} for i,v in zip(ocr_items,tr['translations'])]
              items=[i for i in items if i['translation'] and i['translation']!=i['text']]
@@ -587,8 +667,52 @@ def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN',s
              _CONTEXT.append_page(series_id,chapter_id,page_id,page_index if isinstance(page_index,int) else None,items)
              return {'ok':True,'items':items,'method':f'vision-ocr-{name}:{model}+'+str(tr.get('method')),'ms':round((time.time()-t0)*1000),'fallback_reason':_dots_fallback,'context':dict(_ctx_meta,glossary_fixed=_fx,glossary_violations=_vio)}
          except Exception as e:
-             errors.append(f'{name}:{str(e)[:70]}')
-    raise RuntimeError('视觉通道限速/不可用，请隔1分钟点漫画翻译重试（'+'; '.join(errors[:5])+'）')
+             _vh_mark(name,None,error=str(e)[:120]); errors.append(f'{name}:{str(e)[:70]}')
+    _w=_vh_wait_secs()
+    raise VisionUnavailable(f'视觉通道限速/不可用，约{_w}秒后自动重试（'+'; '.join(errors[:5])+'）',retry_after=_w,detail={'vision_health':_vh_snapshot(),'errors':errors[:9],'fallback_reason':_dots_fallback})
+
+def manga_translate(image_b64=None,image_url=None,source='auto',target='zh-CN',series_id=None,chapter_id=None,page_id=None,page_index=None,glossary=None,context=None):
+    """V5.3入口:同图任务锁去重+结果复用+全局视觉并发信号量。失败不缓存;等待者复用同一结果。"""
+    # 先取原始字节算指纹(image_url下载一次,内层不再重复下载)
+    if not image_b64 and image_url:
+        image_b64=base64.b64encode(_download_image(image_url)).decode()
+    if not image_b64: raise ValueError('image_b64/image_url required')
+    try: _raw=base64.b64decode(image_b64,validate=True)
+    except Exception: raise ValueError('invalid base64 image')
+    _ctx_fp=''
+    try:
+        _p,_m=_ctx_prepare(series_id,chapter_id,page_id,page_index,glossary,context); _ctx_fp=_m.get('fingerprint','')
+    except Exception: pass
+    fp=_manga_fingerprint(_raw,source,target,_ctx_fp)
+    with _MANGA_LOCKS_GUARD:
+        hit=_MANGA_RESULT_CACHE.get(fp)
+        if hit is not None:
+            _MANGA_RESULT_CACHE.move_to_end(fp); out=dict(hit); out['deduped']=True; return out
+        lock=_MANGA_LOCKS.setdefault(fp,threading.Lock())
+    acquired=lock.acquire(timeout=90)
+    if not acquired:
+        raise VisionUnavailable('同图任务排队超时，请稍后重试',retry_after=30,detail={'deduped':True})
+    try:
+        with _MANGA_LOCKS_GUARD:
+            hit=_MANGA_RESULT_CACHE.get(fp)
+            if hit is not None:
+                out=dict(hit); out['deduped']=True; return out
+        if not _VISION_SEM.acquire(timeout=45):
+            raise VisionUnavailable('视觉通道忙（全局并发已满），请稍后重试',retry_after=30,detail={'vision_busy':True})
+        try:
+            result=_manga_translate_inner(image_b64,None,source,target,series_id,chapter_id,page_id,page_index,glossary,context)
+        finally:
+            _VISION_SEM.release()
+        if isinstance(result,dict) and result.get('ok'):
+            with _MANGA_LOCKS_GUARD:
+                _MANGA_RESULT_CACHE[fp]=result
+                while len(_MANGA_RESULT_CACHE)>120: _MANGA_RESULT_CACHE.popitem(last=False)
+        return result
+    finally:
+        lock.release()
+        with _MANGA_LOCKS_GUARD:
+            if _MANGA_LOCKS.get(fp) is lock and not lock.locked(): _MANGA_LOCKS.pop(fp,None)
+
 
 def translate_google(text, source='auto', target='zh-CN'):
     r = SESSION.get('https://translate.googleapis.com/translate_a/single', params={'client': 'gtx', 'sl': source, 'tl': target, 'dt': 't', 'q': text}, timeout=8)
@@ -1001,7 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
             if body is None: self._send(404, {'ok': False, 'error': 'reader asset not found'})
             else: self._send_raw(200, body, READER_TYPES.get(name,'application/octet-stream'))
         elif u.path in ('/', '/health'):
-            self._send(200, {'ok': True, 'service': 'manga-translate', 'carrier': CARRIER, 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/libretranslate/languages', '/libretranslate/detect', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives','glossary','format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
+            self._send(200, {'ok': True, 'service': 'manga-translate', 'carrier': CARRIER, 'endpoints': ['/health', '/reader/', '/v1/translate', '/v1/preload', '/v1/jobs/{id}', '/translate', '/ocr', '/manga', '/libretranslate/translate', '/libretranslate/languages', '/libretranslate/detect', '/v1/chat/completions', '/v1/models'], 'pdfmath': 'openai-compat-shim', 'libre_features': ['alternatives','glossary','format-html'], 'ai': [p[0] for p in AI_PROVIDERS], 'smart': True, 'manga': True, 'vision': [p[0] for p in VISION_PROVIDERS], 'argos': argos_available(), 'libretranslate': True, 'cache': len(_CACHE), 'context_memory': True, 'version':'5.3.0', 'vision_health':_vh_snapshot(), 'context_storage': getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
         elif u.path in ('/v1/models', '/models'):
             self._send(200, {'object': 'list', 'data': [{'id': 'xiaoman-smart', 'object': 'model', 'owned_by': 'xiaoman'}]})
         elif u.path in ('/libretranslate/languages', '/languages'):
@@ -1071,6 +1195,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {'ok':True,'chapter':_CONTEXT.put_chapter(parts[0],parts[1],data.get('relations'),data.get('style'),data.get('summary')),'storage':getattr(_CONTEXT,'path','/tmp/xiaoman-context-memory.json')})
             else:
                 self._send(404, {'ok': False, 'error': 'not found'})
+        except VisionUnavailable as e:
+            self._send(503, {'ok': False, 'error': str(e), 'retry_after': e.retry_after, 'vision_unavailable': True, 'detail': e.detail})
         except RuntimeError as e:
             self._send(503, {'ok': False, 'error': str(e)})
         except Exception as e:
